@@ -201,7 +201,7 @@ server.on('upgrade', (req, socket) => {
 
 function attach(socket) {
   const state = { buf: Buffer.alloc(0), last: Date.now(), authed: false, helloTimer: null, dead: false };
-  clients.set(socket, { role: null, deviceId: null, name: null });
+  clients.set(socket, { role: null, deviceId: null, name: null, started: Date.now() });
   state.helloTimer = setTimeout(() => {
     if (state.authed) return;
     console.log('hello refused  field=hello  reason=no hello within 10s');
@@ -267,7 +267,14 @@ function readFrame(buf) {
 }
 
 function onFrame(socket, state, frame) {
-  if (frame.opcode === 0x8) { drop(socket, 1000, 'bye'); return; }
+  if (frame.opcode === 0x8) {
+    const c = clients.get(socket);
+    const code = frame.payload.length >= 2 ? frame.payload.readUInt16BE(0) : 0;
+    const why = frame.payload.length > 2 ? frame.payload.subarray(2).toString('utf8') : '';
+    console.log('client sent close  code=' + code + '  reason=' + (why || '-') + '  role=' + ((c && c.role) || 'none') + '  device=' + ((c && c.deviceId) || '-'));
+    drop(socket, 1000, 'bye');
+    return;
+  }
   if (frame.opcode === 0x9) { sendRaw(socket, 0xa, frame.payload); return; }
   if (frame.opcode === 0xa) return;
   if (frame.opcode === 0x1) {
@@ -323,6 +330,7 @@ function cleanup(socket) {
   const c = clients.get(socket);
   clients.delete(socket);
   if (!c) return;
+  console.log('closed  role=' + (c.role || 'none') + '  device=' + (c.deviceId || '-') + '  life=' + Math.round((Date.now() - (c.started || Date.now())) / 1000) + 's');
   if (c.role === 'member' && c.deviceId) {
     const m = members.get(c.deviceId);
     if (m && m.socket === socket) {
