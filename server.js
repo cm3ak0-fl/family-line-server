@@ -24,19 +24,20 @@ const path = require('path');
 const crypto = require('crypto');
 
 // ---------- config ----------
-// Values pasted out of Arabic text often carry invisible bidi marks or stray
-// spaces, which used to be compared literally and refused. Everything that
-// compares a room code or a key runs it through norm() first.
-const INVISIBLE = /[\u0000-\u0020\u00A0\u1680\u180E\u2000-\u200F\u2028\u2029\u202A-\u202E\u202F\u205F\u2060\u2066-\u2069\u3000\uFEFF]/g;
-function norm(v) { return String(v == null ? '' : v).replace(INVISIBLE, '').trim(); }
-
 const PORT = Number(process.env.PORT || 8787);
 const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, 'data');
 const MAX_FILE = Math.max(1, Number(process.env.MAX_FILE_MB || 50)) * 1024 * 1024;
-const ROOM_CODE = norm(process.env.ROOM_CODE || randomCode()).toUpperCase();
-const OWNER_KEY = norm(process.env.OWNER_KEY || randomKey());
+const ROOM_CODE = (process.env.ROOM_CODE || randomCode()).trim().toUpperCase();
+const OWNER_KEY = (process.env.OWNER_KEY || randomKey()).trim();
 const PING_MS = 20000;
 const DEAD_MS = 70000;
+
+// People paste invisible characters with Arabic keyboards and links. Strip them
+// before comparing a room code or a key, or a correct value looks wrong.
+const INVISIBLE = /[\u00A0\u061C\u115F\u1160\u1680\u180E\u2000-\u200F\u202A-\u202E\u205F-\u2064\u2066-\u206F\u3000\uFEFF]/g;
+function norm(v) {
+  return String(v == null ? '' : v).replace(INVISIBLE, '').replace(/\s+/g, '').trim();
+}
 
 function randomCode() {
   const abc = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
@@ -268,10 +269,10 @@ function readFrame(buf) {
 
 function onFrame(socket, state, frame) {
   if (frame.opcode === 0x8) {
-    const c = clients.get(socket);
+    const cc = clients.get(socket);
     const code = frame.payload.length >= 2 ? frame.payload.readUInt16BE(0) : 0;
     const why = frame.payload.length > 2 ? frame.payload.subarray(2).toString('utf8') : '';
-    console.log('client sent close  code=' + code + '  reason=' + (why || '-') + '  role=' + ((c && c.role) || 'none') + '  device=' + ((c && c.deviceId) || '-'));
+    console.log('client sent close  code=' + code + '  reason=' + (why || '-') + '  role=' + ((cc && cc.role) || 'none') + '  device=' + ((cc && cc.deviceId) || '-'));
     drop(socket, 1000, 'bye');
     return;
   }
@@ -299,22 +300,6 @@ function sendRaw(socket, opcode, payload) {
 
 function sendText(socket, obj) { sendRaw(socket, 0x1, Buffer.from(JSON.stringify(obj), 'utf8')); }
 
-// A refused hello answers with a plain error frame naming the field that failed,
-// then closes with "hello:<field>" as the close reason, so the app can say which
-// value is wrong instead of a generic "code or key refused".
-function refuseHello(socket, field, message, info) {
-  console.log('hello refused  field=' + field + '  ' + JSON.stringify(info || {}));
-  sendText(socket, { t: 'error', code: 'hello', field: field, message: message });
-  const s = clients.get(socket);
-  if (s) s.closed = true;
-  const reason = 'hello:' + field;
-  const body = Buffer.alloc(2 + Buffer.byteLength(reason));
-  body.writeUInt16BE(1008, 0);
-  body.write(reason, 2);
-  sendRaw(socket, 0x8, body);
-  setTimeout(() => { try { socket.destroy(); } catch (e) {} cleanup(socket); }, 250);
-}
-
 function drop(socket, code, reason) {
   const s = clients.get(socket);
   if (s) s.closed = true;
@@ -339,7 +324,12 @@ function cleanup(socket) {
       sendMembers();
     }
   }
-  if (c.role === 'owner' && c.deviceId) owners.delete(c.deviceId);
+  if (c.role === 'owner' && c.deviceId) {
+    // Only drop the entry if this socket is still the owner's live one: an old
+    // socket closing must not unregister the new connection.
+    const o = owners.get(c.deviceId);
+    if (o && o.socket === socket) owners.delete(c.deviceId);
+  }
   for (const [target, set] of subs) { set.delete(socket); if (!set.size) subs.delete(target); }
 }
 
@@ -352,26 +342,29 @@ function onText(socket, state, m) {
     if (state.authed) return;
     const room = norm(m.room).toUpperCase();
     const role = m.role === 'owner' ? 'owner' : (m.role === 'member' ? 'member' : '');
-    const rawKey = String(m.key == null ? '' : m.key);
-    if (!role) return refuseHello(socket, 'role', 'role must be "owner" or "member"', { got: String(m.role || ''), room });
-    if (room !== ROOM_CODE) return refuseHello(socket, 'room', 'room code does not match this server', { role, got: room, deviceId: String(m.deviceId || '') });
-    const deviceId = String(m.deviceId || '').replace(/[^A-Za-z0-9_-]/g, '').slice(0, 40);
-    if (!deviceId) return refuseHello(socket, 'device', 'deviceId is missing or empty', { role, room });
+    if (!role) return reject(socket, 'role', { got: String(m.role || ''), room: room });
+    if (room !== ROOM_CODE) return reject(socket, 'room', { role: role, got: room });
+    const deviceId = norm(m.deviceId).replace(/[^A-Za-z0-9_-]/g, '').slice(0, 40);
+    if (!deviceId) return reject(socket, 'device');
     const name = String(m.name || '').slice(0, 40) || (role === 'owner' ? 'صاحب الحساب' : 'فرد');
 
-    if (role === 'owner' && norm(rawKey) !== OWNER_KEY) return refuseHello(socket, 'key', 'owner key does not match', { role, room, deviceId, keyLen: rawKey.length, keyHead: rawKey.slice(0, 8) });
-    if (role === 'member' && norm(rawKey).toUpperCase() !== ROOM_CODE) return refuseHello(socket, 'code', 'member key must be the room code', { role, room, deviceId, keyLen: rawKey.length, keyHead: rawKey.slice(0, 8) });
+    if (role === 'owner' && norm(m.key) !== OWNER_KEY) return reject(socket, 'key', { role: role, room: room, deviceId: deviceId, keyLen: String(m.key == null ? '' : m.key).length, keyHead: String(m.key == null ? '' : m.key).slice(0, 8) });
+    if (role === 'member' && norm(m.key).toUpperCase() !== ROOM_CODE) return reject(socket, 'code', { role: role, room: room, deviceId: deviceId, keyLen: String(m.key == null ? '' : m.key).length, keyHead: String(m.key == null ? '' : m.key).slice(0, 8) });
 
     state.authed = true;
     clearTimeout(state.helloTimer);
-    c.role = role; c.deviceId = deviceId; c.name = name;
     console.log('hello ok  role=' + role + '  room=' + room + '  device=' + deviceId + '  nameLen=' + String(m.name || '').length + '  name=' + name);
+    c.role = role; c.deviceId = deviceId; c.name = name;
 
     if (role === 'member') {
       const old = members.get(deviceId);
       if (old && old.socket !== socket) { try { old.socket.destroy(); } catch (e) {} }
       members.set(deviceId, { socket, name, deviceId, camera: 'off', consent: 'ask', lastSeen: Date.now() });
     } else {
+      // Same rule as a member: one live socket per device. A reconnect from the
+      // same phone replaces the old socket instead of leaving it orphaned.
+      const old = owners.get(deviceId);
+      if (old && old.socket !== socket) { try { old.socket.destroy(); } catch (e) {} }
       owners.set(deviceId, { socket, name });
     }
 
@@ -505,6 +498,27 @@ function onText(socket, state, m) {
     case 'ping': sendText(socket, { t: 'pong', at: Date.now() }); return;
     default: return;
   }
+}
+
+/** Tell the client which field failed, then close. */
+const REJECT_TEXT = {
+  role: 'role must be "owner" or "member"',
+  room: 'room code does not match this server',
+  device: 'deviceId is missing or empty',
+  key: 'owner key does not match',
+  code: 'member key must be the room code',
+};
+function reject(socket, field, info) {
+  console.log('hello refused  field=' + field + (info ? '  ' + JSON.stringify(info) : ''));
+  sendText(socket, { t: 'error', code: 'hello', field: field, message: REJECT_TEXT[field] || field });
+  const s = clients.get(socket);
+  if (s) s.closed = true;
+  const reason = 'hello:' + field;
+  const body = Buffer.alloc(2 + Buffer.byteLength(reason));
+  body.writeUInt16BE(1008, 0);
+  body.write(reason, 2);
+  sendRaw(socket, 0x8, body);
+  setTimeout(() => { try { socket.destroy(); } catch (e) {} cleanup(socket); }, 250);
 }
 
 // Diagnostics: one line per relayed control message, and a 5-second summary of
