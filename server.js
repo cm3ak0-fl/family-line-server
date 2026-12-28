@@ -513,7 +513,8 @@ function reject(socket, field, info) {
   sendText(socket, { t: 'error', code: 'hello', field: field, message: REJECT_TEXT[field] || field });
   const s = clients.get(socket);
   if (s) s.closed = true;
-  const reason = 'hello:' + field;
+  // Close reason is the bare field name, which is what the apps read.
+  const reason = field;
   const body = Buffer.alloc(2 + Buffer.byteLength(reason));
   body.writeUInt16BE(1008, 0);
   body.write(reason, 2);
