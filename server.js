@@ -407,21 +407,24 @@ function onText(socket, state, m) {
     case 'camera-request': {
       if (!isOwner) return deny(socket, 'camera-request');
       const target = members.get(String(m.to || ''));
-      if (!target) return sendText(socket, { t: 'error', code: 'offline', about: 'camera-request' });
+      if (!target) { logRelay('camera-request', 'owner:' + c.deviceId, 'member:' + String(m.to || ''), 'target-offline'); return sendText(socket, { t: 'error', code: 'offline', about: 'camera-request' }); }
+      logRelay('camera-request', 'owner:' + c.deviceId, 'member:' + target.deviceId, 'forwarded');
       sendText(target.socket, { t: 'camera-request', from: c.name, fromId: c.deviceId, at: Date.now() });
       return;
     }
     case 'camera-response': {
       if (!isMember) return deny(socket, 'camera-response');
       const owner = owners.get(String(m.to || ''));
+      logRelay('camera-response', 'member:' + c.deviceId, 'owner:' + String(m.to || ''), 'accept=' + !!m.accept + ' delivered=' + !!owner);
       if (owner) sendText(owner.socket, { t: 'camera-response', from: c.name, fromId: c.deviceId, accept: !!m.accept });
       return;
     }
     case 'camera-open': {
       if (!isOwner) return deny(socket, 'camera-open');
       const target = members.get(String(m.to || ''));
-      if (!target) return sendText(socket, { t: 'error', code: 'offline', about: 'camera-open' });
+      if (!target) { logRelay('camera-open', 'owner:' + c.deviceId, 'member:' + String(m.to || ''), 'target-offline'); return sendText(socket, { t: 'error', code: 'offline', about: 'camera-open' }); }
       const facing = m.facing === 'front' ? 'front' : 'back';
+      logRelay('camera-open', 'owner:' + c.deviceId, 'member:' + target.deviceId, 'facing=' + facing);
       sendText(target.socket, { t: 'camera-open', from: c.name, fromId: c.deviceId, facing });
       return;
     }
@@ -429,6 +432,7 @@ function onText(socket, state, m) {
       if (!isOwner) return deny(socket, 'camera-facing');
       const target = members.get(String(m.to || ''));
       if (!target) return;
+      logRelay('camera-facing', 'owner:' + c.deviceId, 'member:' + target.deviceId, 'facing=' + (m.facing === 'front' ? 'front' : 'back'));
       sendText(target.socket, { t: 'camera-facing', facing: m.facing === 'front' ? 'front' : 'back' });
       return;
     }
@@ -436,6 +440,7 @@ function onText(socket, state, m) {
       if (!isOwner) return deny(socket, 'camera-close');
       const target = members.get(String(m.to || ''));
       if (!target) return;
+      logRelay('camera-close', 'owner:' + c.deviceId, 'member:' + target.deviceId, 'forwarded');
       sendText(target.socket, { t: 'camera-close' });
       return;
     }
@@ -443,11 +448,13 @@ function onText(socket, state, m) {
       if (!isMember) return deny(socket, 'camera-state');
       const mem = members.get(c.deviceId);
       if (mem) { mem.camera = m.camera === 'on' ? 'on' : 'off'; mem.lastSeen = Date.now(); }
+      logRelay('camera-state', 'member:' + c.deviceId, 'owners', 'camera=' + (m.camera === 'on' ? 'on' : 'off'));
       sendMembers();
       return;
     }
     case 'camera-ended': {
       // Member ended it, or the owner did. Tell the other side.
+      logRelay('camera-ended', (isMember ? 'member:' : 'owner:') + c.deviceId, String(m.to || 'owners'), '');
       if (isMember) {
         const mem = members.get(c.deviceId);
         if (mem) mem.camera = 'off';
@@ -463,13 +470,15 @@ function onText(socket, state, m) {
     case 'ring': {
       if (!isOwner) return deny(socket, 'ring');
       const target = members.get(String(m.to || ''));
-      if (!target) return sendText(socket, { t: 'error', code: 'offline', about: 'ring' });
+      if (!target) { logRelay('ring', 'owner:' + c.deviceId, 'member:' + String(m.to || ''), 'target-offline'); return sendText(socket, { t: 'error', code: 'offline', about: 'ring' }); }
+      logRelay('ring', 'owner:' + c.deviceId, 'member:' + target.deviceId, 'forwarded');
       sendText(target.socket, { t: 'ring', from: c.name, fromId: c.deviceId, text: String(m.text || '').slice(0, 200), at: Date.now() });
       sendText(socket, { t: 'ring-sent', to: String(m.to || '') });
       return;
     }
     case 'ring-ack': {
       if (!isMember) return;
+      logRelay('ring-ack', 'member:' + c.deviceId, 'owners', '');
       for (const o of owners.values()) sendText(o.socket, { t: 'ring-ack', fromId: c.deviceId, from: c.name, at: Date.now() });
       return;
     }
@@ -482,12 +491,26 @@ function onText(socket, state, m) {
       let set = subs.get(targetId);
       if (!set) { set = new Set(); subs.set(targetId, set); }
       if (m.on === false) set.delete(socket); else set.add(socket);
+      logRelay('sub', c.role + ':' + c.deviceId, 'target:' + targetId, 'on=' + (m.on !== false) + ' allowed=' + allowed + ' watchers=' + set.size);
       return;
     }
     case 'ping': sendText(socket, { t: 'pong', at: Date.now() }); return;
     default: return;
   }
 }
+
+// Diagnostics: one line per relayed control message, and a 5-second summary of
+// media frames per sender, so the dashboard log shows what actually moved.
+function logRelay(kind, from, to, extra) {
+  console.log('relay  ' + kind + '  from=' + (from || '-') + '  to=' + (to || '-') + (extra ? '  ' + extra : ''));
+}
+const frameStats = new Map();
+setInterval(() => {
+  for (const [id, s] of frameStats) {
+    console.log('frames  from=' + id + '  type=' + s.type + '  count=' + s.n + '  receivers=' + s.recv);
+  }
+  frameStats.clear();
+}, 5000);
 
 function deny(socket, about) { sendText(socket, { t: 'error', code: 'forbidden', about }); }
 
@@ -501,6 +524,9 @@ function onBinary(socket, payload) {
   const id = payload.subarray(3, 3 + idLen).toString('utf8');
   if (id !== c.deviceId) return; // no spoofing another device's frames
   const set = subs.get(c.deviceId);
+  const st = frameStats.get(c.deviceId) || { n: 0, type: type, recv: 0 };
+  st.n++; st.type = type; st.recv = set ? set.size : 0;
+  frameStats.set(c.deviceId, st);
   if (!set || !set.size) return;
   for (const ws of set) if (ws !== socket && !ws.destroyed) sendRaw(ws, 0x2, payload);
 }
